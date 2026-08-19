@@ -13,6 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from app.api import appointments, chat, metrics
 from app.config import settings
 from app.db.session import init_db
+from app.observability import tracing
 
 logging.basicConfig(
     level=settings.log_level,
@@ -26,8 +27,11 @@ STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
+    tracing.setup()
     logger.info("startup complete: model=%s tracing=%s", settings.llm_model, settings.tracing_enabled)
     yield
+    # Langfuse batches spans; without this the last turns never leave the process.
+    tracing.flush()
 
 
 app = FastAPI(

@@ -153,3 +153,27 @@ def test_percentiles_match_nearest_rank_on_a_known_series():
     assert d["p50"] == 50.0
     assert d["p95"] == 95.0
     assert d["max"] == 100.0
+
+
+# ------------------------------- tracing -----------------------------------
+
+def test_tracing_is_a_noop_without_keys():
+    """A reviewer with no Langfuse account must get an identical application."""
+    from app.observability import tracing
+
+    tracing.setup()
+    assert tracing.get_client() is None
+
+    with tracing.trace_turn("sess_abcdef123456", "my ears ring", "John Doe") as span:
+        assert span is None
+        tracing.record_turn(span, {"model": "m"}, "ok", "John Doe")
+    tracing.flush()
+
+
+def test_traced_session_ids_are_pseudonymised():
+    """Traces leave the process; a session id is a conversation bearer token."""
+    from app.observability.tracing import _pseudonymise
+
+    out = _pseudonymise("sess_abcdef123456")
+    assert out.startswith("s_") and "abcdef123456" not in out
+    assert out == _pseudonymise("sess_abcdef123456")

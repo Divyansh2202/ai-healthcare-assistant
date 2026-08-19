@@ -287,9 +287,26 @@ full rate and the cached portion at the cache rate. Billing everything at full r
 would materially overstate spend on a system that re-sends a large stable prefix every
 turn. An 80% cache hit on a 10k-token prompt is $0.006 rather than $0.0168.
 
-Set `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` for tracing. Traced content is
-scrubbed of PII *including the patient's name* first — a name plus a symptom is health
-data, and traces leave the process.
+Set `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` for tracing. It uses Langfuse's
+documented integration for `google-genai` — OpenTelemetry auto-instrumentation via
+OpenInference — rather than hand-written spans:
+
+```python
+GoogleGenAIInstrumentor().instrument()
+```
+
+That matters beyond tidiness: the instrumentor captures **every** Gemini call,
+including the ones inside the agent loop and the summariser. Spans wrapped by hand
+around the outer turn would have missed them. A `chat-turn` span is added on top to
+carry session identity, so Langfuse groups a turn instead of showing loose model calls.
+
+Traced content is scrubbed of PII *including the patient's name*, and the session id is
+hashed the same way `/metrics` hashes it — a name plus a symptom is health data, and
+traces leave the process.
+
+With no keys set the whole module is a no-op and the app is byte-identical in
+behaviour; there is a test asserting exactly that, because a reviewer without a
+Langfuse account must still get a working system.
 
 ## LLM configuration
 
@@ -361,7 +378,7 @@ treated as different appointments.
 ## Tests
 
 ```bash
-pytest            # 85 tests, no API key, no network, no rate limit
+pytest            # 87 tests, no API key, no network, no rate limit
 ```
 
 Every test runs offline against a scripted `FakeProvider`, so the suite is

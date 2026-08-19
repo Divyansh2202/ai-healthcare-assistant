@@ -7,4 +7,5 @@ psycopg[binary]==3.3.4
 redis==8.1.0
 google-genai==2.18.1
 langfuse==4.14.4
+openinference-instrumentation-google-genai==1.4.1
 httpx==0.28.1
