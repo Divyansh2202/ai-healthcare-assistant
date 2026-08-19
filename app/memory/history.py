@@ -2,9 +2,14 @@
 
 Capped and TTL'd. An uncapped history is both a cost problem (every turn
 re-sends the whole conversation) and a context-window problem. We keep the
-newest N turns and drop the oldest, which is the right trade here because the
+newest messages and drop the oldest, which is the right trade here because the
 durable facts already live in the symptom ledger -- history is only needed for
 conversational coherence, not as the record of what the patient reported.
+
+Trimming has to cut on a SAFE BOUNDARY. A naive `messages[-N:]` can start the
+window on a tool response whose function call was just dropped, and Gemini
+rejects a function_response with no preceding function_call. So the window is
+pulled back to the nearest real user message.
 """
 
 from __future__ import annotations
@@ -71,8 +76,29 @@ def load(session_id: str) -> list[Message]:
         return []
 
 
+def _safe_window(messages: list[Message], limit: int) -> list[Message]:
+    """The newest `limit` messages, pulled back to a clean boundary.
+
+    A conversation sent to the model must never begin with a function response
+    that has no matching call, nor with a model turn that answers a user message
+    the model can no longer see. The nearest preceding real user message is the
+    only safe place to cut.
+    """
+    if len(messages) <= limit:
+        return messages
+
+    cut = len(messages) - limit
+    for index in range(cut, len(messages)):
+        message = messages[index]
+        if message.role == "user" and message.tool_name is None:
+            return messages[index:]
+    # No user message in the tail: keep the last exchange rather than sending
+    # something malformed.
+    return [m for m in messages[cut:] if m.role != "tool"]
+
+
 def save(session_id: str, messages: list[Message]) -> None:
-    trimmed = messages[-settings.history_max_turns :]
+    trimmed = _safe_window(messages, settings.history_max_messages)
     get_store().set_with_ttl(
         _key(session_id),
         json.dumps([_to_dict(m) for m in trimmed]),

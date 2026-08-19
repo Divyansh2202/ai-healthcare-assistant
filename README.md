@@ -240,17 +240,28 @@ Three tiers, because they have different lifetimes and different consequences wh
 | Tier | Store | Lifetime | What breaks if it is lost |
 |---|---|---|---|
 | Working memory | Redis `wm:{session}` | 30 min TTL | The confirmation gate; the patient repeats themselves |
-| Conversation history | Redis `hist:{session}` | 30 min TTL, capped at 40 turns | Conversational coherence |
+| Conversation history | Redis `hist:{session}` | 30 min TTL, capped at 40 **messages** | Conversational coherence |
 | Symptom ledger | Postgres | Permanent | The clinical record — this is the one that matters |
 
 The split matters. History is for coherence; the **ledger** is the record of what the
 patient reported, and it is what summaries are built from. That is why history can be
 truncated aggressively without losing anything clinical.
 
+**Truncation cuts on a safe boundary, not at an arbitrary index.** A naive
+`messages[-N:]` can start the window on a function response whose call was just
+dropped, and Gemini rejects a `function_response` with no preceding
+`function_call`. The window is pulled back to the nearest real user message. The
+setting was also called `history_max_turns` while trimming *messages* — one exchange
+with tool calls is four or more messages, so the name overstated retained history by
+about 4x. It is now `history_max_messages`.
+
 Redis being unavailable degrades to an in-process store with the same TTL semantics
 rather than to a black hole — a store that silently returned nothing would break the
 booking confirmation gate without any error. It logs a warning saying state will not
-survive a restart.
+survive a restart. Redis failing *mid-conversation* is handled too: a failed read is
+treated as a cache miss and a failed write is logged and dropped, so the patient
+repeats themselves rather than seeing an error. Booking is unaffected — it is
+idempotent and gated on Postgres.
 
 Cross-session memory (recognising a returning patient) is deliberately **not**
 implemented — the brief scopes everything to one conversation. The seam is the
@@ -462,7 +473,7 @@ treated as different appointments.
 ## Tests
 
 ```bash
-pytest            # 94 tests, no API key, no network, no rate limit
+pytest            # 104 tests, no API key, no network, no rate limit
 ```
 
 Every test runs offline against a scripted `FakeProvider`, so the suite is

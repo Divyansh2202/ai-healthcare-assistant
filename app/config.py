@@ -60,7 +60,10 @@ class Settings(BaseSettings):
 
     # Memory
     working_memory_ttl_seconds: int = 1800
-    history_max_turns: int = 40
+    # Messages, not turns -- one exchange with tool calls is 4+ messages, so
+    # this is roughly a dozen exchanges. It was named history_max_turns, which
+    # overstated the retained conversation by about 4x.
+    history_max_messages: int = 40
 
     # Tracing is optional. With no keys the app runs identically, just untraced.
     langfuse_public_key: str = ""

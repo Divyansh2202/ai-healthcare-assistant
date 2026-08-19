@@ -45,18 +45,38 @@ class InProcessStore(KeyValueStore):
 
 
 class RedisStore(KeyValueStore):
+    """Redis, with every operation degrading rather than raising.
+
+    Connecting at startup is not the only way Redis fails -- it can drop
+    mid-conversation. A read that raises would 500 the turn, so a failed read
+    is treated as a cache miss and a failed write is logged and dropped. The
+    consequence is a patient repeating themselves, which is far better than an
+    error page, and booking is unaffected because it is idempotent and gated on
+    Postgres rather than on this.
+    """
+
     def __init__(self, client) -> None:
         self._client = client
 
     def get(self, key: str) -> str | None:
-        value = self._client.get(key)
+        try:
+            value = self._client.get(key)
+        except Exception as exc:
+            logger.warning("memory: read failed (%s); treating as a miss", exc.__class__.__name__)
+            return None
         return value.decode() if isinstance(value, bytes) else value
 
     def set_with_ttl(self, key: str, value: str, ttl_seconds: int) -> None:
-        self._client.set(key, value, ex=ttl_seconds)
+        try:
+            self._client.set(key, value, ex=ttl_seconds)
+        except Exception as exc:
+            logger.warning("memory: write failed (%s); state not persisted", exc.__class__.__name__)
 
     def delete(self, key: str) -> None:
-        self._client.delete(key)
+        try:
+            self._client.delete(key)
+        except Exception as exc:
+            logger.warning("memory: delete failed (%s)", exc.__class__.__name__)
 
 
 _store: KeyValueStore | None = None
