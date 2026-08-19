@@ -5,103 +5,230 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Metrics · Healthcare Assistant</title>
 <style>
-  :root { --bg:#f6f7f9; --fg:#1a1d21; --muted:#6b7280; --line:#e3e6ea; --accent:#2563eb; }
-  @media (prefers-color-scheme: dark) {
-    :root { --bg:#14171a; --fg:#e8eaed; --muted:#9aa3ad; --line:#2a2f35; --accent:#60a5fa; }
+  :root {
+    color-scheme: light;
+    --surface: #fcfcfb; --surface-2: #f2f2f0; --surface-3: #e8e8e5;
+    --line: #dededa; --grid: #e8e8e5;
+    --text: #0b0b0b; --text-2: #52514e; --text-3: #7d7c77;
+    --accent: #2a78d6; --accent-ink: #fff; --warn: #a15c00;
+    --shadow: 0 1px 2px rgb(0 0 0 / .05);
   }
-  * { box-sizing:border-box; }
-  body { margin:0; padding:20px; background:var(--bg); color:var(--fg);
-         font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }
-  header { display:flex; justify-content:space-between; align-items:baseline; margin-bottom:18px; }
-  h1 { font-size:16px; margin:0; }
-  h2 { font-size:13px; margin:26px 0 8px; color:var(--muted); font-weight:600;
-       text-transform:uppercase; letter-spacing:.04em; }
-  a { color:var(--accent); }
-  .tiles { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:10px; }
-  .tile { border:1px solid var(--line); border-radius:10px; padding:12px 14px; }
-  .tile .label { font-size:12px; color:var(--muted); }
-  .tile .value { font-size:22px; font-variant-numeric:tabular-nums; margin-top:3px; }
-  table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; }
-  th,td { text-align:right; padding:6px 10px; border-bottom:1px solid var(--line); font-size:13px; }
-  th:first-child, td:first-child { text-align:left; }
-  th { color:var(--muted); font-weight:600; }
-  .wrap { overflow-x:auto; }
-  .empty { color:var(--muted); padding:14px 0; }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      color-scheme: dark;
+      --surface: #1a1a19; --surface-2: #232322; --surface-3: #2c2c2a;
+      --line: #34342f; --grid: #2c2c2a;
+      --text: #fff; --text-2: #c3c2b7; --text-3: #8f8e86;
+      --accent: #3987e5; --accent-ink: #0b0b0b; --warn: #e0a33c;
+      --shadow: 0 1px 2px rgb(0 0 0 / .3);
+    }
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --surface: #1a1a19; --surface-2: #232322; --surface-3: #2c2c2a;
+    --line: #34342f; --grid: #2c2c2a;
+    --text: #fff; --text-2: #c3c2b7; --text-3: #8f8e86;
+    --accent: #3987e5; --accent-ink: #0b0b0b; --warn: #e0a33c;
+  }
+
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--surface); color: var(--text);
+    font: 14px/1.55 ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  header {
+    position: sticky; top: 0; z-index: 5;
+    display: flex; align-items: center; gap: 12px; padding: 13px 24px;
+    border-bottom: 1px solid var(--line);
+    background: color-mix(in srgb, var(--surface) 88%, transparent); backdrop-filter: blur(8px);
+  }
+  h1 { font-size: 15px; margin: 0; font-weight: 600; }
+  .spacer { flex: 1; }
+  .live { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-3); }
+  .live b { width: 6px; height: 6px; border-radius: 50%; background: var(--accent);
+            animation: breathe 2s ease-in-out infinite; }
+  @keyframes breathe { 0%,100% { opacity: .35 } 50% { opacity: 1 } }
+  .hbtn { font: inherit; font-size: 13px; color: var(--text-2); text-decoration: none;
+          background: none; border: 0; border-radius: 8px; padding: 6px 10px; cursor: pointer; }
+  .hbtn:hover { background: var(--surface-2); color: var(--text); }
+
+  main { max-width: 1180px; margin: 0 auto; padding: 22px 24px 60px; }
+  h2 { font-size: 12px; letter-spacing: .06em; text-transform: uppercase;
+       color: var(--text-3); font-weight: 600; margin: 30px 0 11px; }
+
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(168px, 1fr)); gap: 12px; }
+  .tile { background: var(--surface-2); border: 1px solid var(--line);
+          border-radius: 12px; padding: 14px 16px; box-shadow: var(--shadow); }
+  .tile .k { font-size: 12px; color: var(--text-2); }
+  .tile .v { font-size: 26px; line-height: 1.2; margin-top: 5px; font-variant-numeric: tabular-nums; letter-spacing: -.01em; }
+  .tile .sub { font-size: 11.5px; color: var(--text-3); margin-top: 3px; font-variant-numeric: tabular-nums; }
+
+  .panels { display: grid; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); gap: 12px; }
+  .panel { background: var(--surface-2); border: 1px solid var(--line);
+           border-radius: 12px; padding: 15px 17px; box-shadow: var(--shadow); }
+  .panel h3 { margin: 0 0 3px; font-size: 13px; font-weight: 600; }
+  .panel .cap { margin: 0 0 13px; font-size: 11.5px; color: var(--text-3); }
+
+  /* Bars: single hue (one measure), <=24px thick, 4px rounded data-end,
+     square at the baseline, direct-labelled. */
+  .bars { display: flex; flex-direction: column; gap: 9px; }
+  .bar { display: grid; grid-template-columns: minmax(58px, max-content) 1fr auto; align-items: center; gap: 11px; }
+  .bar .lbl { font-size: 12px; color: var(--text-2); font-variant-numeric: tabular-nums;
+              overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 150px; }
+  /* display:block is load-bearing: these are spans, and width/height do not
+     apply to inline boxes -- without it every bar renders as an empty track. */
+  .bar .track { display: block; background: var(--grid); border-radius: 2px; height: 14px; overflow: hidden; }
+  .bar .fill { display: block; height: 100%; background: var(--accent);
+               border-radius: 2px 4px 4px 2px; min-width: 2px;
+               transition: width .35s cubic-bezier(.4,0,.2,1); }
+  .bar .val { font-size: 12px; font-variant-numeric: tabular-nums; color: var(--text); min-width: 62px; text-align: right; }
+  .bar:hover .fill { filter: brightness(1.08); }
+
+  .wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { text-align: right; padding: 8px 11px; border-bottom: 1px solid var(--line); font-size: 12.5px; white-space: nowrap; }
+  th:first-child, td:first-child { text-align: left; }
+  th { color: var(--text-3); font-weight: 600; font-size: 11.5px; text-transform: uppercase; letter-spacing: .04em; }
+  tbody tr:hover { background: var(--surface-3); }
+  tbody tr:last-child td { border-bottom: 0; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text-2); }
+  .tag { display: inline-block; font-size: 11px; padding: 2px 7px; border-radius: 6px;
+         background: color-mix(in srgb, var(--warn) 14%, transparent); color: var(--warn);
+         border: 1px solid color-mix(in srgb, var(--warn) 30%, transparent); margin: 1px 2px 1px 0; }
+  .muted { color: var(--text-3); }
+  .empty { color: var(--text-2); background: var(--surface-2); border: 1px dashed var(--line);
+           border-radius: 12px; padding: 26px; text-align: center; }
+  .empty a { color: var(--accent); }
 </style>
 </head>
 <body>
+
 <header>
   <h1>Metrics</h1>
-  <span><a href="/">chat</a> · <a href="/metrics">raw JSON</a> · <a href="/docs">API</a></span>
+  <span class="live"><b></b> live</span>
+  <span class="spacer"></span>
+  <a class="hbtn" href="/">Chat</a>
+  <a class="hbtn" href="/metrics" target="_blank">Raw JSON</a>
+  <a class="hbtn" href="/docs" target="_blank">API</a>
+  <button class="hbtn" id="theme" title="Toggle theme">Theme</button>
 </header>
-<div id="root"><p class="empty">Loading…</p></div>
+
+<main id="root"><p class="empty">Loading…</p></main>
 
 <script>
-const n = (v, d = 0) => v == null ? '—' : Number(v).toLocaleString(undefined,
-  { minimumFractionDigits: d, maximumFractionDigits: d });
+const saved = localStorage.getItem('theme');
+if (saved) document.documentElement.dataset.theme = saved;
+document.getElementById('theme').onclick = () => {
+  const dark = matchMedia('(prefers-color-scheme: dark)').matches;
+  const now = document.documentElement.dataset.theme || (dark ? 'dark' : 'light');
+  const next = now === 'dark' ? 'light' : 'dark';
+  document.documentElement.dataset.theme = next;
+  localStorage.setItem('theme', next);
+};
 
-function dist(title, d) {
-  if (!d) return '';
-  return `<h2>${title}</h2><div class="wrap"><table>
-    <tr><th>mean</th><th>p50</th><th>p95</th><th>max</th></tr>
-    <tr><td>${n(d.mean)}</td><td>${n(d.p50)}</td><td>${n(d.p95)}</td><td>${n(d.max)}</td></tr>
-  </table></div>`;
+const num = (v, d = 0) => v == null ? '—'
+  : Number(v).toLocaleString(undefined, { minimumFractionDigits: d, maximumFractionDigits: d });
+const esc = s => String(s).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+
+function tile(k, v, sub) {
+  return `<div class="tile"><div class="k">${k}</div><div class="v">${v}</div>` +
+         (sub ? `<div class="sub">${sub}</div>` : '') + `</div>`;
+}
+
+/* One measure across a few statistics -> single hue, direct labels.
+   Per-statistic colours would be the rainbow-bar anti-pattern. */
+function barPanel(title, caption, rows, fmt) {
+  if (!rows.length) return '';
+  const max = Math.max(...rows.map(r => r[1]), 1);
+  const bars = rows.map(([label, value]) => `
+    <div class="bar" title="${esc(label)}: ${fmt(value)}">
+      <span class="lbl">${esc(label)}</span>
+      <span class="track"><span class="fill" style="width:${Math.max((value / max) * 100, 1.5)}%"></span></span>
+      <span class="val">${fmt(value)}</span>
+    </div>`).join('');
+  return `<div class="panel"><h3>${title}</h3><p class="cap">${caption}</p>
+          <div class="bars">${bars}</div></div>`;
 }
 
 async function render() {
-  const [m, turns] = await Promise.all([
-    fetch('/metrics').then(r => r.json()),
-    fetch('/metrics/turns?limit=15').then(r => r.json()),
-  ]);
+  let m, turns;
+  try {
+    [m, turns] = await Promise.all([
+      fetch('/metrics').then(r => r.json()),
+      fetch('/metrics/turns?limit=25').then(r => r.json()),
+    ]);
+  } catch {
+    document.getElementById('root').innerHTML =
+      '<p class="empty">Cannot reach the API. Is the app running?</p>';
+    return;
+  }
+
   const s = m.summary;
   const root = document.getElementById('root');
 
   if (!s || !s.turns) {
-    root.innerHTML = '<p class="empty">No turns recorded yet. Send a message in the '
-      + '<a href="/">chat</a> first.</p>';
+    root.innerHTML = `<p class="empty">No turns recorded yet.<br>
+      Send a message in the <a href="/">chat</a> and this fills in.</p>`;
     return;
   }
 
-  const guardrails = Object.entries(s.guardrails_triggered || {});
+  // Refused turns complete in well under a millisecond; rounding them all to
+  // "0 ms" hides that the guardrail short-circuit is doing its job.
+  const ms = v => (v != null && v < 10 ? num(v, 2) : num(v, 0)) + ' ms';
+  const guardrails = Object.entries(s.guardrails_triggered || {}).sort((a, b) => b[1] - a[1]);
 
   root.innerHTML = `
     <div class="tiles">
-      <div class="tile"><div class="label">Turns</div><div class="value">${n(s.turns)}</div></div>
-      <div class="tile"><div class="label">Total tokens</div><div class="value">${n(s.tokens.total)}</div></div>
-      <div class="tile"><div class="label">Cache hit rate</div><div class="value">${n(s.tokens.cache_hit_rate * 100, 1)}%</div></div>
-      <div class="tile"><div class="label">Total cost</div><div class="value">$${n(s.cost_usd.total, 4)}</div></div>
-      <div class="tile"><div class="label">Cost / turn</div><div class="value">$${n(s.cost_usd.mean_per_turn, 4)}</div></div>
-      <div class="tile"><div class="label">Steps / turn</div><div class="value">${n(s.agent.mean_steps, 2)}</div></div>
+      ${tile('Turns', num(s.turns), `${num(s.agent.mean_steps, 2)} steps · ${num(s.agent.mean_tool_calls, 2)} tools per turn`)}
+      ${tile('Total tokens', num(s.tokens.total), `${num(s.tokens.input)} in · ${num(s.tokens.output)} out`)}
+      ${tile('Cache hit rate', num(s.tokens.cache_hit_rate * 100, 1) + '%', `${num(s.tokens.cached)} cached tokens`)}
+      ${tile('Total cost', '$' + num(s.cost_usd.total, 4), `$${num(s.cost_usd.mean_per_turn, 4)} per turn`)}
+      ${tile('Latency p95', s.latency_ms ? ms(s.latency_ms.p95) : '—', s.latency_ms ? `p50 ${ms(s.latency_ms.p50)}` : '')}
+      ${tile('TTFT p95', s.ttft_ms ? ms(s.ttft_ms.p95) : '—', s.ttft_ms ? `p50 ${ms(s.ttft_ms.p50)}` : 'no model calls yet')}
     </div>
 
-    <h2>Tokens</h2>
-    <div class="wrap"><table>
-      <tr><th>input</th><th>output</th><th>cached</th><th>thinking</th></tr>
-      <tr><td>${n(s.tokens.input)}</td><td>${n(s.tokens.output)}</td>
-          <td>${n(s.tokens.cached)}</td><td>${n(s.tokens.thoughts)}</td></tr>
-    </table></div>
-
-    ${dist('Latency (ms)', s.latency_ms)}
-    ${dist('Time to first token (ms)', s.ttft_ms)}
-
-    <h2>Guardrails triggered</h2>
-    ${guardrails.length
-      ? `<div class="wrap"><table>${guardrails
-          .map(([k, v]) => `<tr><td>${k}</td><td>${n(v)}</td></tr>`).join('')}</table></div>`
-      : '<p class="empty">None triggered.</p>'}
+    <h2>Distributions</h2>
+    <div class="panels">
+      ${barPanel('Request latency', 'End of turn, including tool calls and retries.',
+        [['mean', s.latency_ms.mean], ['p50', s.latency_ms.p50], ['p95', s.latency_ms.p95], ['max', s.latency_ms.max]], ms)}
+      ${s.ttft_ms
+        ? barPanel('Time to first token', 'Measured at the provider boundary.',
+            [['mean', s.ttft_ms.mean], ['p50', s.ttft_ms.p50], ['p95', s.ttft_ms.p95], ['max', s.ttft_ms.max]], ms)
+        : `<div class="panel"><h3>Time to first token</h3>
+           <p class="cap">Not recorded yet — refused turns never reach the model.</p></div>`}
+      ${guardrails.length
+        ? barPanel('Guardrails triggered', 'Turns where a control fired.', guardrails, v => num(v))
+        : `<div class="panel"><h3>Guardrails triggered</h3><p class="cap">None so far.</p></div>`}
+    </div>
 
     <h2>Recent turns</h2>
-    <div class="wrap"><table>
-      <tr><th>session</th><th>model</th><th>in</th><th>cached</th><th>out</th>
-          <th>ttft ms</th><th>latency ms</th><th>steps</th><th>cost</th><th>guardrails</th></tr>
-      ${turns.map(t => `<tr>
-        <td>${t.session_id}</td><td>${t.model}</td>
-        <td>${n(t.input_tokens)}</td><td>${n(t.cached_tokens)}</td><td>${n(t.output_tokens)}</td>
-        <td>${n(t.ttft_ms)}</td><td>${n(t.latency_ms)}</td><td>${n(t.steps)}</td>
-        <td>$${n(t.estimated_cost_usd, 4)}</td>
-        <td>${(t.guardrails_triggered || []).join(', ') || '—'}</td>
-      </tr>`).join('')}
-    </table></div>`;
+    <div class="panel" style="padding:0"><div class="wrap"><table>
+      <thead><tr>
+        <th>Session</th><th>Model</th><th>In</th><th>Cached</th><th>Out</th>
+        <th>TTFT</th><th>Latency</th><th>Steps</th><th>Cost</th><th style="text-align:left">Guardrails</th>
+      </tr></thead>
+      <tbody>${turns.map(t => `<tr>
+        <td class="mono">${esc(t.session_id)}</td>
+        <td class="muted">${esc(t.model)}</td>
+        <td>${num(t.input_tokens)}</td>
+        <td>${t.cached_tokens ? num(t.cached_tokens) : '<span class="muted">0</span>'}</td>
+        <td>${num(t.output_tokens)}</td>
+        <td>${t.ttft_ms == null ? '<span class="muted">—</span>' : ms(t.ttft_ms)}</td>
+        <td>${ms(t.latency_ms)}</td>
+        <td>${num(t.steps)}</td>
+        <td>$${num(t.estimated_cost_usd, 4)}</td>
+        <td style="text-align:left">${(t.guardrails_triggered || []).length
+          ? t.guardrails_triggered.map(g => `<span class="tag">${esc(g)}</span>`).join('')
+          : '<span class="muted">—</span>'}</td>
+      </tr>`).join('')}</tbody>
+    </table></div></div>
+
+    <h2>Configuration</h2>
+    <div class="panel"><div class="wrap"><table>
+      <tbody>${Object.entries(m.config).map(([k, v]) =>
+        `<tr><td>${esc(k)}</td><td class="mono">${esc(v)}</td></tr>`).join('')}</tbody>
+    </table></div></div>`;
 }
 
 render();
