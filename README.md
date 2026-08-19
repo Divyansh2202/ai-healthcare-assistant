@@ -1,57 +1,132 @@
 # AI Healthcare Assistant
 
 A conversational intake assistant. It collects symptoms, asks follow-up questions,
-routes each complaint to a department, books appointments through tool calling, and
-writes a separate doctor-facing summary for each department.
+routes each complaint to the right department, books appointments through tool calling,
+and writes a separate doctor-facing summary for each one.
 
-It is not a doctor and is built so that it cannot pretend to be one.
+It isn't a doctor, and it's built so it can't pretend to be one.
+
+## Running it
+
+You need a Gemini API key with access to a Gemini 3 series model. Get one from
+[Google AI Studio](https://aistudio.google.com/apikey) — the free tier is enough to try
+it, with the caveat below.
 
 ```bash
-cp .env.example .env          # then put your Gemini API key in it
+cp .env.example .env
+```
+
+Open `.env` and set at minimum:
+
+```bash
+GOOGLE_API_KEY=your-key-here
+```
+
+Then:
+
+```bash
 docker compose up
 ```
 
-Open <http://localhost:8000>. Three containers: the app, Postgres, Redis.
+That brings up three containers — the app, Postgres and Redis — and the chat is at
+<http://localhost:8000>. Metrics are at <http://localhost:8000/dashboard>, the OpenAPI
+docs at `/docs`.
+
+Optionally, if you want traces, add Langfuse keys from
+[cloud.langfuse.com](https://cloud.langfuse.com):
+
+```bash
+LANGFUSE_PUBLIC_KEY=pk-lf-...
+LANGFUSE_SECRET_KEY=sk-lf-...
+```
+
+Leave them blank and the app runs exactly the same, just untraced. Everything you need
+for the observability requirement is at `/metrics` either way.
+
+**About the free tier.** It allows 5 requests per minute and 20 per day, *per model*.
+One conversation turn costs 2–3 requests, so a free key is worth roughly 7–10 turns per
+model per day. When it runs out you'll get a clear "try again in about N seconds"
+rather than a crash, and the app will fall back to another model automatically because
+quota is tracked per model. A paid key removes the limit and enables prompt caching.
+
+If you'd rather not use Docker:
+
+```bash
+pip install -r requirements-dev.txt
+pytest                                    # 104 tests, no key or network needed
+uvicorn app.main:app --reload             # needs Postgres and Redis running
+```
 
 ---
 
 ## Contents
 
-- [What it does](#what-it-does)
+- [Running it](#running-it)
+- [What a conversation actually looks like](#what-a-conversation-actually-looks-like)
 - [Architecture](#architecture) · [Why this shape](#why-this-shape)
 - [Scaling](#scaling)
+- [One provider today, not one by design](#one-provider-today-not-one-by-design)
+- [Optimisations worth making](#optimisations-worth-making)
 - [Prompting strategy](#prompting-strategy)
 - [Memory implementation](#memory-implementation)
 - [Guardrails](#guardrails)
 - [Observability](#observability)
-- [LLM configuration](#llm-configuration)
-- [API](#api)
-- [Tests](#tests)
-- [Tradeoffs](#tradeoffs)
-- [What I would do next](#what-i-would-do-next)
-
----
+- [LLM configuration](#llm-configuration) · [API](#api) · [Tests](#tests)
+- [Decision records](#decision-records) · [Tradeoffs](#tradeoffs)
 
 ## What it does
 
-The interesting requirement in the brief is this one:
+Most of the brief is straightforward. One requirement isn't:
 
 > A user may discuss both recurring headaches and hearing issues. The assistant should
 > book a Neurology appointment, book an ENT appointment, and generate separate
 > summaries for each department.
 
-Everything in the design follows from taking that seriously. If the summary is
-generated from the conversation transcript, the ENT doctor receives the patient's
-neurological history and vice versa — wrong clinically, and a data-minimisation
-failure. So the transcript is never the input to a summary.
+Almost the whole design falls out of taking that seriously. The obvious implementation
+is to hand the model the conversation and ask for a summary — and it fails immediately,
+because the ENT doctor then receives the patient's neurological history and vice versa.
+That's wrong clinically, and it's a data-minimisation problem too. So the transcript is
+never the input to a summary.
 
-Instead the agent maintains a **symptom ledger keyed by department**. Each summary is
-generated from one department's slice of that ledger and nothing else. There is a test
-that asserts exactly this, and it is the test I would point at first:
+What the agent keeps instead is a **symptom ledger keyed by department**. Each summary
+is generated from one department's slice of it and nothing else. If you only read one
+test, read this one:
 
 ```
 tests/test_agent_loop.py::test_two_departments_get_two_appointments_and_separate_summaries
 ```
+
+## What a conversation actually looks like
+
+This is a real session, not a mock-up. The patient describes ringing in both ears, the
+assistant records it and asks one follow-up at a time, and only proposes a booking once
+it has the symptom, a duration, a severity and a name.
+
+![Chat, first half](docs/screenshots/chat-1.jpg)
+
+Two things worth noticing. The small `record_symptom` chips are the agent calling a
+tool — it writes to the ledger the moment a symptom is clear enough to route, rather
+than waiting until the end. And each reply carries its own numbers: time to first
+token, total latency, tokens, cost. That's the observability requirement showing up
+where you can actually see it rather than buried in a log.
+
+![Chat, second half](docs/screenshots/chat-2.jpg)
+
+Notice the assistant asks for a name before it proposes anything, and `propose_booking`
+fires *without* booking. The actual write needs a separate confirmation. That gate is
+enforced in code, not by asking the model nicely — `book_appointment` refuses unless a
+matching proposal is sitting in working memory.
+
+You can also see one turn took 20 seconds. That's the provider, not us: the primary
+model was rate limited and the request fell through to a slower one. The fallback did
+its job, and the number is visible rather than hidden.
+
+The metrics page updates live off the same data:
+
+![Metrics dashboard](docs/screenshots/metrics.jpg)
+
+Eight turns, 30,765 tokens, five cents. The p95 latency of 21 seconds is that same
+fallback turn — which is exactly what a p95 is for.
 
 ## Architecture
 
@@ -143,9 +218,9 @@ literal schema to the validation model instead.
 
 ## Scaling
 
-Honest framing first: this is a single-process take-home, and several things below are
-"where it breaks" rather than "how it scales today". The useful question is which
-constraint binds first.
+Worth being straight about this: it's a single-process take-home, and most of what
+follows is "where it breaks" rather than "how it scales today". The useful question
+isn't whether it scales, it's which constraint hits first.
 
 ### What already scales horizontally
 
@@ -164,12 +239,12 @@ except metrics.
 | 4 | **Postgres writes** | Appointment inserts are tiny; the ledger is the hot table | Index on `(session_id, department)` exists; partition by date at volume |
 | 5 | **Redis memory** | Working memory and history are TTL'd at 30 min and capped at 40 turns | Bounded by construction — this one does not run away |
 
-The first constraint is the real one and it is **not** an application problem. An LLM
-agent at scale is a rate-limit and cost management problem long before it is a compute
-problem, which is why the provider layer has per-model cooldown, capability learning
-and a fallback chain, and why cost is measured per turn rather than estimated later.
+The first one is the real constraint, and it isn't an application problem at all. An
+LLM agent at scale is a rate-limit and cost problem long before it's a compute problem.
+That's why the provider layer has per-model cooldown, capability learning and a fallback
+chain, and why cost is measured per turn instead of estimated afterwards.
 
-### What is deliberately not built
+### What I deliberately didn't build
 
 - **Durable resume.** A crash mid-turn loses that turn. The symptom ledger survives, so
   the patient does not lose their history — they lose one exchange. Making the turn
@@ -188,6 +263,82 @@ and a fallback chain, and why cost is measured per turn rather than estimated la
 **$0.045 per conversation** at current pricing. Prompt caching would cut the input side
 by about 90% once running on a key where caching is available — the code path is
 implemented and the cost model already prices cache hits correctly.
+
+## One provider today, not one by design
+
+Everything runs on Gemini right now, with a fallback chain across four Gemini models.
+That's a deliberate scope decision rather than a limitation baked into the code.
+
+The only file that knows Gemini exists is `app/llm/gemini.py`. Everything above it —
+the agent loop, the tools, the guardrails, the metrics — talks to the `LLMProvider`
+protocol in `app/llm/base.py`, which is two methods:
+
+```python
+def stream_turn(...)        -> AsyncIterator[StreamEvent]    # tools attached, no schema
+async def generate_structured(...) -> StructuredResult       # schema attached, no tools
+```
+
+Adding Anthropic or OpenAI means writing one class implementing those two methods.
+Nothing else changes, and the test suite already proves the seam holds: every agent
+test runs against `FakeProvider`, a scripted implementation of the same protocol, with
+no network at all.
+
+The fallback today is **within** one provider, which helps with capacity but not with
+an outage — if Google is down, everything is down. Cross-provider fallback is the
+obvious next step and the interface is already the right shape for it. I didn't build
+it because it needs a second API key to test honestly, and an untested failover path is
+worse than no failover path.
+
+Two things would need care when adding a second provider, and they're the reason this
+isn't a five-minute job:
+
+- **Tool schema dialects differ.** Gemini takes a subset of JSON Schema (see
+  [ADR 0002](docs/adr/0002-literal-tool-schemas.md)); Anthropic and OpenAI take
+  different subsets. The declarations would need a per-provider shape.
+- **Token accounting differs.** Reasoning tokens, cached tokens and how they're
+  reported all vary. The `Usage` dataclass is provider-neutral, but each provider needs
+  its own parser — which is already how `parse_usage` is structured.
+
+## Optimisations worth making
+
+Roughly in order of what I'd actually do next, with the reasoning rather than just a
+wishlist.
+
+**An eval set. This is the real gap.** Around 50 conversations with expected department
+routing and expected tool sequences, run in CI on every prompt change. Right now I could
+edit the system prompt, degrade routing accuracy, and nothing would catch it — the 104
+tests cover mechanics, not quality. Everything else on this list is smaller than this
+one.
+
+**Make prompt caching actually engage.** The system prompt and tool schemas are ~3k
+identical tokens on every request. The code path is written and the cost model already
+prices cache hits correctly, but the free tier allows zero cache storage so it has never
+fired. On a paid key it would cut input cost by roughly 90%, and input is where the
+money goes — look at the metrics screenshot: 29,999 input tokens against 676 output.
+
+**Summarise old history instead of truncating it.** Right now the oldest messages are
+dropped once history passes the cap. A rolling summary would keep the substance at a
+fraction of the tokens. The symptom ledger means nothing clinical is lost either way,
+so this is a cost and coherence optimisation, not a correctness one.
+
+**Batch the summary generation.** Booking two departments makes two separate structured
+calls. They're independent, so they could run concurrently rather than serially —
+worth roughly a second on a two-department conversation.
+
+**Cross-provider fallback**, per the section above.
+
+**Move metrics to Prometheus or OTel.** The in-process deque shows one replica's view.
+The collection points already exist; it's an exporter, not a rewrite.
+
+**Durable turns.** A crash mid-turn loses that exchange. The ledger survives, so the
+patient doesn't lose their history, but the in-flight step is gone. This is the point
+where a graph engine with checkpointing earns its keep — see
+[ADR 0003](docs/adr/0003-no-agent-framework.md).
+
+**A lease per session.** Two concurrent requests on one session could interleave and
+race the conversation state. Booking is safe regardless because it's idempotent and
+gated, but the working memory isn't. A chat UI sends one request at a time, which is why
+this isn't urgent.
 
 ## Prompting strategy
 
@@ -508,6 +659,8 @@ rather than final.
 
 ## Tradeoffs
 
+Every one of these is a decision I'd defend, but they're decisions, not free wins.
+
 **Regex for PII instead of Presidio.** Presidio pulls spaCy and a language model into
 the image, slowing the build and adding a failure mode on a reviewer's machine. The
 brief says "reasonable implementations are sufficient". Regex is deterministic,
@@ -563,29 +716,3 @@ change, and the cost model already prices cache hits correctly (an 80% hit on a
 
 Implicit caching was tried first and never produced a non-zero `cached_tokens` on this
 workload, which is why the explicit path exists.
-
-## What I would do next
-
-In priority order:
-
-1. **An eval set.** ~50 conversations with expected department routing and expected
-   tool sequences, run in CI on every prompt change. Right now a prompt edit could
-   degrade routing and nothing would catch it. This is the biggest real gap.
-2. **Explicit context caching** to make the cache metric non-zero.
-3. **A turn-gap requirement on the confirmation gate**, behind a config flag.
-4. **Alembic migrations.**
-5. **Rate limiting per session**, and a per-conversation cost ceiling with graceful
-   degradation.
-6. **Structured logging with a correlation id** through every layer.
-
-## Notes on running it
-
-The app needs a Gemini API key with access to a Gemini 3 series model.
-
-Free-tier keys have two separate limits, **both per model**: 5 requests/minute and 20
-requests/day. One conversation turn costs 2–3 requests, so a free key is worth roughly
-7–10 turns per model per day. The fallback chain stretches this because quota is
-per-model, and the app degrades with a clear message rather than hanging when every
-model is exhausted. A paid key removes both limits and enables prompt caching.
-
-`gemini-2.5-*` models are retired and return 404 — do not configure them.
