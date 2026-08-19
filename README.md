@@ -18,7 +18,8 @@ Open <http://localhost:8000>. Three containers: the app, Postgres, Redis.
 ## Contents
 
 - [What it does](#what-it-does)
-- [Architecture](#architecture)
+- [Architecture](#architecture) · [Why this shape](#why-this-shape)
+- [Scaling](#scaling)
 - [Prompting strategy](#prompting-strategy)
 - [Memory implementation](#memory-implementation)
 - [Guardrails](#guardrails)
@@ -101,9 +102,92 @@ Dependencies point one way: `db` → `agent` → `api`. `app/llm/base.py` is the
 the agent knows about the model provider, so swapping Gemini for another vendor means
 writing one class, not touching the agent.
 
-**No agent framework.** LangChain or LangGraph would have hidden the loop, the tool
-boundary and the token accounting — the three things this assignment is actually
-grading. The loop is ~120 readable lines in `app/agent/loop.py`.
+### Why this shape
+
+Three structural choices, each with the reasoning kept in an ADR rather than in
+someone's head.
+
+**No agent framework** ([ADR 0003](docs/adr/0003-no-agent-framework.md)). This is not
+"frameworks are bad" — LangGraph genuinely fits the shape of a clinical workflow:
+explicit graph, conditional edges, durable checkpointing, native human-in-the-loop.
+
+It was rejected on fit and cost, not principle. The control requirements here are
+about thirty lines: one dispatch function, a consent check against working memory,
+two counters, and a `db` handle passed into handlers. LangGraph's value compounds
+with graph *complexity* — branching, parallelism, resume across restarts — and this
+agent is a linear loop with a ceiling.
+
+The deciding argument is debuggability. Every bug that actually cost time on this
+project was at the provider boundary: Gemini 3 rejecting a replayed function call
+without its `thought_signature`; `await generate_content_stream(...)` not issuing the
+request, so model fallback silently never fired; `gemini-3.6-flash` rejecting a
+`thinking_budget=0` that `3.5-flash` accepts; the tracer substituting a stream wrapper
+without `__anext__`. Each was found by reading our own ~40 lines of streaming code.
+Behind a framework's provider adapter, the same hunt means reading someone else's
+adapter and hoping the fix is exposed as an option.
+
+**No MCP** ([ADR 0001](docs/adr/0001-in-process-tools-not-mcp.md)). MCP solves
+distribution — N clients against M tool servers. This is one deployable whose tools
+exist only to serve its own agent. Concretely, `book_appointment` reads Redis working
+memory, reads the symptom ledger **on the request's open Postgres transaction**, calls
+the LLM, and writes on that same transaction. A process boundary through the middle of
+that either breaks atomicity or becomes a hand-rolled distributed transaction over
+JSON-RPC. And Gemini's MCP support executes tools automatically, which would fire
+`book_appointment` before the application could check the patient consented.
+
+**Literal tool schemas** ([ADR 0002](docs/adr/0002-literal-tool-schemas.md)). Deriving
+them from pydantic was tried and reverted: Gemini accepts only a subset of JSON Schema,
+so pydantic's output needs a translation layer that cost *more* lines than the literals
+it replaced — and that layer had already caused a silent failure here. A test pins the
+literal schema to the validation model instead.
+
+## Scaling
+
+Honest framing first: this is a single-process take-home, and several things below are
+"where it breaks" rather than "how it scales today". The useful question is which
+constraint binds first.
+
+### What already scales horizontally
+
+The application is **stateless between requests**. Conversation state lives in Redis,
+appointments and the symptom ledger in Postgres, so a second replica behind a load
+balancer needs no sticky sessions and no coordination. Nothing is cached in process
+except metrics.
+
+### What binds first, in order
+
+| # | Constraint | Symptom | Fix |
+|---|---|---|---|
+| 1 | **Provider rate limits** | 429s under concurrent load long before CPU matters | Per-model quota pools, request queue, the existing cooldown + fallback chain |
+| 2 | **In-process metrics** | `/metrics` shows one replica's view; the deque is not shared | Export to Prometheus/OTel; the collection points already exist |
+| 3 | **Turn latency, not throughput** | 2–7s per turn holds a connection the whole time | Already async end to end; the ceiling is provider latency, not the event loop |
+| 4 | **Postgres writes** | Appointment inserts are tiny; the ledger is the hot table | Index on `(session_id, department)` exists; partition by date at volume |
+| 5 | **Redis memory** | Working memory and history are TTL'd at 30 min and capped at 40 turns | Bounded by construction — this one does not run away |
+
+The first constraint is the real one and it is **not** an application problem. An LLM
+agent at scale is a rate-limit and cost management problem long before it is a compute
+problem, which is why the provider layer has per-model cooldown, capability learning
+and a fallback chain, and why cost is measured per turn rather than estimated later.
+
+### What is deliberately not built
+
+- **Durable resume.** A crash mid-turn loses that turn. The symptom ledger survives, so
+  the patient does not lose their history — they lose one exchange. Making the turn
+  itself resumable is the point at which a graph engine with checkpointing earns its
+  place (ADR 0003).
+- **Concurrency control per session.** Two simultaneous requests on one `session_id`
+  could interleave. Booking is still safe — it is idempotent and gated — but the
+  conversation state could race. A lease key in Redis is the fix; it is not written
+  because a chat UI produces one request at a time.
+- **Multi-tenancy.** No tenant isolation, because there is no tenant concept. The
+  session is the only scope.
+
+### Cost at volume
+
+~40k input + 4k output tokens per conversation on `gemini-3.5-flash` is roughly
+**$0.045 per conversation** at current pricing. Prompt caching would cut the input side
+by about 90% once running on a key where caching is available — the code path is
+implemented and the cost model already prices cache hits correctly.
 
 ## Prompting strategy
 
@@ -396,6 +480,20 @@ deterministic and works in CI. The ones worth reading:
 | `test_stream_survives_an_aiter_only_wrapper` | Enabling tracing does not break streaming |
 | `test_idempotency_key_prevents_duplicate_booking` | No duplicate appointments |
 | `test_past_dates_are_refused` | The model's date arithmetic is not trusted |
+
+## Decision records
+
+The three questions most worth arguing about, with the reasoning kept rather than
+summarised:
+
+| ADR | Question | Outcome |
+|---|---|---|
+| [0001](docs/adr/0001-in-process-tools-not-mcp.md) | Should tools sit behind MCP? | No — it would put a process boundary through an open transaction and hand tool execution to the SDK, removing the consent gate |
+| [0002](docs/adr/0002-literal-tool-schemas.md) | Derive tool schemas from pydantic? | Tried, reverted — the translation layer Gemini needs cost more than the literals and had already caused a silent failure |
+| [0003](docs/adr/0003-no-agent-framework.md) | LangGraph or LangChain? | No — fit and cost, not principle; every bug that cost time was at the provider boundary, where a framework adapter would have hidden it |
+
+Each records the conditions that would flip the decision, so they are re-openable
+rather than final.
 
 ## Tradeoffs
 
