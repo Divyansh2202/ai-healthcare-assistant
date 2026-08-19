@@ -157,9 +157,20 @@ def test_percentiles_match_nearest_rank_on_a_known_series():
 
 # ------------------------------- tracing -----------------------------------
 
-def test_tracing_is_a_noop_without_keys():
-    """A reviewer with no Langfuse account must get an identical application."""
+def test_tracing_is_a_noop_without_keys(monkeypatch):
+    """A reviewer with no Langfuse account must get an identical application.
+
+    The keys are cleared explicitly rather than relying on the developer's .env
+    -- this test previously passed or failed depending on local configuration,
+    which is not a test.
+    """
+    from app.config import settings
     from app.observability import tracing
+
+    monkeypatch.setattr(settings, "langfuse_public_key", "")
+    monkeypatch.setattr(settings, "langfuse_secret_key", "")
+    monkeypatch.setattr(tracing, "_client", None)
+    monkeypatch.setattr(tracing, "_instrumented", False)
 
     tracing.setup()
     assert tracing.get_client() is None

@@ -228,6 +228,13 @@ class GeminiProvider(LLMProvider):
                     # here is what actually surfaces a 429/503/400 inside this
                     # try block; without it the error escaped the loop and no
                     # fallback ever ran.
+                    #
+                    # aiter() first, not anext() directly: when the OpenInference
+                    # instrumentor is active it substitutes a wrapper object that
+                    # implements __aiter__ but not __anext__, and calling anext()
+                    # on it raises TypeError. Enabling tracing broke every chat
+                    # turn until this was found.
+                    candidate_stream = aiter(candidate_stream)
                     first_chunk = await anext(candidate_stream)
                 except Exception as exc:
                     # Learn the capability and retry this same model once,

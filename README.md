@@ -378,7 +378,7 @@ treated as different appointments.
 ## Tests
 
 ```bash
-pytest            # 87 tests, no API key, no network, no rate limit
+pytest            # 94 tests, no API key, no network, no rate limit
 ```
 
 Every test runs offline against a scripted `FakeProvider`, so the suite is
@@ -393,6 +393,7 @@ deterministic and works in CI. The ones worth reading:
 | `test_medical_advice_is_replaced_before_it_reaches_the_patient` | Output guard, not just prompt instruction |
 | `test_pii_is_redacted_before_the_model_sees_it` | Redaction happens at egress |
 | `test_declared_parameters_match_the_validation_model` | Schema and handler cannot drift apart |
+| `test_stream_survives_an_aiter_only_wrapper` | Enabling tracing does not break streaming |
 | `test_idempotency_key_prevents_duplicate_booking` | No duplicate appointments |
 | `test_past_dates_are_refused` | The model's date arithmetic is not trusted |
 

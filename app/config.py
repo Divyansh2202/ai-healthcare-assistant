@@ -66,8 +66,15 @@ class Settings(BaseSettings):
     langfuse_public_key: str = ""
     langfuse_secret_key: str = ""
     langfuse_host: str = "https://cloud.langfuse.com"
+    # Langfuse's own docs use LANGFUSE_BASE_URL; accept either spelling rather
+    # than silently ignoring the one a reviewer copies from their dashboard.
+    langfuse_base_url: str = ""
 
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
+
+    @property
+    def langfuse_url(self) -> str:
+        return self.langfuse_base_url or self.langfuse_host
 
     @property
     def tracing_enabled(self) -> bool:

@@ -28,6 +28,11 @@ from typing import Any, TypeVar
 from app.config import settings
 from app.guardrails.pii import scrub_for_trace
 
+try:  # optional dependency: absent installs simply run untraced
+    from langfuse import propagate_attributes
+except Exception:
+    propagate_attributes = None  # type: ignore[assignment]
+
 logger = logging.getLogger(__name__)
 
 F = TypeVar("F", bound=Callable[..., Any])
@@ -53,7 +58,7 @@ def setup() -> None:
         _client = Langfuse(
             public_key=settings.langfuse_public_key,
             secret_key=settings.langfuse_secret_key,
-            host=settings.langfuse_host,
+            host=settings.langfuse_url,
         )
         GoogleGenAIInstrumentor().instrument()
         _instrumented = True
@@ -85,25 +90,33 @@ def trace_turn(session_id: str, user_message: str, patient_name: str | None = No
         yield None
         return
 
-    span = None
     try:
-        span = client.start_span(
-            name="chat-turn",
-            input={"message": scrub_for_trace(user_message, patient_name)},
-        )
-        with contextlib.suppress(Exception):
-            span.update_trace(
+        # start_as_current_observation makes this the ACTIVE span, so the
+        # OpenInference-instrumented Gemini calls made inside the turn nest
+        # underneath it rather than arriving as loose top-level traces.
+        # propagate_attributes is how v4 sets TRACE-level fields; calling
+        # update_trace() on the span does not exist and failed silently.
+        attribute_scope = (
+            propagate_attributes(
                 session_id=_pseudonymise(session_id),
                 tags=["healthcare-assistant"],
             )
-        yield span
+            if propagate_attributes is not None
+            else contextlib.nullcontext()
+        )
+        with (
+            attribute_scope,
+            client.start_as_current_observation(
+                name="chat-turn",
+                as_type="agent",
+                input={"message": scrub_for_trace(user_message, patient_name)},
+            ) as span,
+        ):
+            yield span
     except Exception as exc:
-        logger.warning("tracing: span failed (%s)", exc.__class__.__name__)
+        # Tracing must never take the assistant down.
+        logger.warning("tracing: span failed (%s: %s)", exc.__class__.__name__, exc)
         yield None
-    finally:
-        if span is not None:
-            with contextlib.suppress(Exception):
-                span.end()
 
 
 def _pseudonymise(session_id: str) -> str:
