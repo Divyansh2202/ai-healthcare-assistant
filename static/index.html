@@ -354,7 +354,10 @@ form.addEventListener('submit', async e => {
         } else if (type === 'error') {
           hideStatus();
           if (bubble) bubble.classList.remove('streaming');
-          addMessage('bot', data.message).classList.add('blocked');
+          const b = addMessage('bot', data.message);
+          b.classList.add('blocked');
+          // A retryable failure should not look like a dead end.
+          if (data.retryable) addAside([chip(data.reason, 'guard')]);
         }
       }
     }

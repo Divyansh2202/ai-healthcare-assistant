@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import uuid
 from typing import Any
 
@@ -60,6 +61,53 @@ def _sse(event: str, payload: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(payload)}\n\n"
 
 
+def _classify_failure(exc: Exception) -> dict[str, Any]:
+    """Turn a provider exception into something a patient can act on.
+
+    "Something went wrong on our side" is the wrong answer for a rate limit:
+    it is not our side, it is not permanent, and it tells the person nothing
+    about whether to wait or give up. Provider text is never echoed to the
+    patient -- it can contain project ids and quota internals -- but it is
+    logged in full.
+    """
+    text = str(exc)
+
+    if "RESOURCE_EXHAUSTED" in text or "429" in text:
+        retry_after = None
+        match = re.search(r"retryDelay['\"]?:\s*['\"]?(\d+)", text)
+        if match:
+            retry_after = int(match.group(1))
+        wait = f" Try again in about {retry_after} seconds." if retry_after else " Try again shortly."
+        return {
+            "message": "The assistant is busy right now and has hit its request limit."
+                       + wait,
+            "reason": "rate_limited",
+            "retry_after_seconds": retry_after,
+            "retryable": True,
+        }
+
+    if "UNAVAILABLE" in text or "503" in text:
+        return {
+            "message": "The assistant is temporarily unavailable. Please try again in a moment.",
+            "reason": "upstream_unavailable",
+            "retryable": True,
+        }
+
+    if "API_KEY_INVALID" in text or "PERMISSION_DENIED" in text or "401" in text or "403" in text:
+        # Operator error, not the patient's. Say so without leaking the key.
+        return {
+            "message": "The assistant is not configured correctly. Please contact support.",
+            "reason": "misconfigured",
+            "retryable": False,
+        }
+
+    return {
+        "message": "Something went wrong handling that. Please try again.",
+        "reason": "internal_error",
+        "retryable": True,
+    }
+
+
 @router.post("/chat")
 async def chat(request: ChatRequest) -> StreamingResponse:
     session_id = request.session_id or f"sess_{uuid.uuid4().hex[:12]}"
@@ -93,12 +141,9 @@ async def chat(request: ChatRequest) -> StreamingResponse:
                             final_metrics = event.data.get("metrics", {})
                         yield _sse(event.type, event.data)
                 except Exception as exc:
+                    # Full detail to the log, an actionable summary to the patient.
                     logger.exception("chat turn failed for session %s", session_id)
-                    yield _sse(
-                        "error",
-                        {"message": "Something went wrong on our side. Please try again.",
-                         "type": exc.__class__.__name__},
-                    )
+                    yield _sse("error", _classify_failure(exc))
                     return
                 finally:
                     # Commit whatever the tools already did, even if the client

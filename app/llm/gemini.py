@@ -54,8 +54,17 @@ async def _prepend(first: Any, rest: Any):
             yield chunk
 
 
-def _to_contents(messages: Sequence[Message]) -> list[types.Content]:
-    """Map our neutral Message list onto Gemini's Content/Part structure."""
+def _to_contents(
+    messages: Sequence[Message], *, include_signatures: bool = True
+) -> list[types.Content]:
+    """Map our neutral Message list onto Gemini's Content/Part structure.
+
+    `include_signatures` exists because Gemini 3's rules here are asymmetric:
+    replaying a function call WITHOUT its thought_signature is rejected, but
+    replaying several completed signed calls from earlier turns is also
+    rejected (400 INVALID_ARGUMENT) once the history grows. Rather than guess
+    the exact rule, the caller tries with signatures and falls back to without.
+    """
     contents: list[types.Content] = []
     for message in messages:
         if message.role == "tool":
@@ -77,7 +86,7 @@ def _to_contents(messages: Sequence[Message]) -> list[types.Content]:
             parts.append(types.Part.from_text(text=message.content))
         for call in message.tool_calls:
             part = types.Part.from_function_call(name=call.name, args=call.args)
-            if call.thought_signature:
+            if call.thought_signature and include_signatures:
                 # Required by Gemini 3: replaying a function call without its
                 # signature is rejected outright.
                 part.thought_signature = call.thought_signature
@@ -199,6 +208,10 @@ class GeminiProvider(LLMProvider):
         usage = Usage()
         finish_reason: str | None = None
         contents = _to_contents(messages)
+        contents_without_signatures = _to_contents(messages, include_signatures=False)
+        signatures_present = any(
+            part.thought_signature for content in contents for part in (content.parts or [])
+        )
 
         # Open the stream, falling back on capacity errors. Once the first
         # chunk has been yielded we are committed -- switching models
@@ -237,11 +250,14 @@ class GeminiProvider(LLMProvider):
                     candidate_stream = aiter(candidate_stream)
                     first_chunk = await anext(candidate_stream)
                 except Exception as exc:
-                    # Learn the capability and retry this same model once,
-                    # rather than skipping to a worse one over a parameter.
+                    # A 400 means we sent something this model will not accept.
+                    # Two known causes, each with a cheaper fix than giving up.
+                    if not self._is_capability_error(exc):
+                        raise
+
+                    # (a) the model rejects thinking_config entirely
                     if (
-                        self._is_capability_error(exc)
-                        and gen_config.thinking_config is not None
+                        gen_config.thinking_config is not None
                         and model_name not in self._no_thinking_config
                     ):
                         self._no_thinking_config.add(model_name)
@@ -252,7 +268,21 @@ class GeminiProvider(LLMProvider):
                         candidate_stream = await self._client.aio.models.generate_content_stream(
                             model=model_name, contents=contents, config=gen_config
                         )
-                        first_chunk = await anext(candidate_stream)
+                        first_chunk = await anext(aiter(candidate_stream))
+
+                    # (b) replayed thought signatures from earlier turns are
+                    #     rejected once the history contains several of them
+                    elif signatures_present:
+                        logger.warning(
+                            "%s rejected the request with replayed thought signatures; "
+                            "retrying without them", model_name
+                        )
+                        candidate_stream = await self._client.aio.models.generate_content_stream(
+                            model=model_name,
+                            contents=contents_without_signatures,
+                            config=gen_config,
+                        )
+                        first_chunk = await anext(aiter(candidate_stream))
                     else:
                         raise
 

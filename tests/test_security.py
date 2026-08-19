@@ -188,3 +188,36 @@ def test_traced_session_ids_are_pseudonymised():
     out = _pseudonymise("sess_abcdef123456")
     assert out.startswith("s_") and "abcdef123456" not in out
     assert out == _pseudonymise("sess_abcdef123456")
+
+
+# --------------------------- error classification --------------------------
+
+def test_rate_limit_is_reported_as_temporary_with_a_wait():
+    """'Something went wrong on our side' is wrong for a rate limit: it is not
+    our side, it is not permanent, and it tells the person nothing."""
+    from app.api.chat import _classify_failure
+
+    r = _classify_failure(Exception("429 RESOURCE_EXHAUSTED ... 'retryDelay': '41s'"))
+    assert r["reason"] == "rate_limited"
+    assert r["retryable"] is True
+    assert r["retry_after_seconds"] == 41
+    assert "41 seconds" in r["message"]
+
+
+def test_misconfiguration_is_not_presented_as_retryable():
+    from app.api.chat import _classify_failure
+
+    r = _classify_failure(Exception("400 API_KEY_INVALID"))
+    assert r["reason"] == "misconfigured"
+    assert r["retryable"] is False
+
+
+def test_provider_internals_never_reach_the_patient():
+    """Quota errors carry project ids and quota metric names."""
+    from app.api.chat import _classify_failure
+
+    raw = ("429 RESOURCE_EXHAUSTED quotaId: GenerateRequestsPerDayPerProjectPerModel-FreeTier "
+           "project: my-secret-project-1234 model: gemini-3.5-flash")
+    message = _classify_failure(Exception(raw))["message"]
+    for leak in ("my-secret-project-1234", "quotaId", "GenerateRequests", "gemini-3.5-flash"):
+        assert leak not in message
