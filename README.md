@@ -1,0 +1,464 @@
+# AI Healthcare Assistant
+
+A conversational intake assistant. It collects symptoms, asks follow-up questions,
+routes each complaint to a department, books appointments through tool calling, and
+writes a separate doctor-facing summary for each department.
+
+It is not a doctor and is built so that it cannot pretend to be one.
+
+```bash
+cp .env.example .env          # then put your Gemini API key in it
+docker compose up
+```
+
+Open <http://localhost:8000>. Three containers: the app, Postgres, Redis.
+
+---
+
+## Contents
+
+- [What it does](#what-it-does)
+- [Architecture](#architecture)
+- [Prompting strategy](#prompting-strategy)
+- [Memory implementation](#memory-implementation)
+- [Guardrails](#guardrails)
+- [Observability](#observability)
+- [LLM configuration](#llm-configuration)
+- [API](#api)
+- [Tests](#tests)
+- [Tradeoffs](#tradeoffs)
+- [What I would do next](#what-i-would-do-next)
+
+---
+
+## What it does
+
+The interesting requirement in the brief is this one:
+
+> A user may discuss both recurring headaches and hearing issues. The assistant should
+> book a Neurology appointment, book an ENT appointment, and generate separate
+> summaries for each department.
+
+Everything in the design follows from taking that seriously. If the summary is
+generated from the conversation transcript, the ENT doctor receives the patient's
+neurological history and vice versa — wrong clinically, and a data-minimisation
+failure. So the transcript is never the input to a summary.
+
+Instead the agent maintains a **symptom ledger keyed by department**. Each summary is
+generated from one department's slice of that ledger and nothing else. There is a test
+that asserts exactly this, and it is the test I would point at first:
+
+```
+tests/test_agent_loop.py::test_two_departments_get_two_appointments_and_separate_summaries
+```
+
+## Architecture
+
+```
+browser (SSE)
+     │
+     ▼
+POST /chat ──► INPUT GUARD  sanitize → injection scan → PII redact
+     │              │
+     │              └─ refuse here (0 tokens spent) if the scan trips
+     ▼
+AGENT LOOP  (max 8 steps, max 10 tool calls per turn)
+     │
+     ├─► Gemini stream  [tools attached, NO response schema]
+     │        │
+     │        ├─ text ────► OUTPUT GUARD ──► patient
+     │        └─ functionCall ──► validate args ──► execute
+     │                                 │
+     │     ┌───────────────────────────┼──────────────────┐
+     │     ▼              ▼            ▼                  ▼
+     │  record_       retract_    propose_          book_appointment
+     │  symptom       symptom     booking           (needs a pending
+     │     │                         │               proposal to exist)
+     │     ▼                         ▼                     │
+     │  ledger (Postgres)     working memory (Redis)       │
+     │     │                                               │
+     │     └──── one department's slice ──► summarise ─────┤
+     │            [response schema, NO tools]              ▼
+     │                                             POST /appointments
+     ▼                                             (idempotency key)
+metrics: tokens · TTFT · latency · cost   ──►  /metrics  +  Langfuse (optional)
+```
+
+**Layout**
+
+| Path | Responsibility |
+|---|---|
+| `app/llm/` | Provider-agnostic interface + the Gemini implementation |
+| `app/agent/` | Prompts, tool definitions and dispatch, the loop |
+| `docs/adr/` | Architecture decisions, with the reasoning kept |
+| `app/memory/` | Working memory and conversation history (Redis) |
+| `app/guardrails/` | PII, prompt injection, medical-advice blocking |
+| `app/observability/` | Metrics store, optional Langfuse tracing |
+| `app/db/` | Models and the repository layer (Postgres) |
+| `app/api/` | HTTP surface |
+
+Dependencies point one way: `db` → `agent` → `api`. `app/llm/base.py` is the only thing
+the agent knows about the model provider, so swapping Gemini for another vendor means
+writing one class, not touching the agent.
+
+**No agent framework.** LangChain or LangGraph would have hidden the loop, the tool
+boundary and the token accounting — the three things this assignment is actually
+grading. The loop is ~120 readable lines in `app/agent/loop.py`.
+
+## Prompting strategy
+
+**Structure over length.** The system prompt is explicit sections with one-line rules,
+not prose. Hard constraints first, then the department list, then the conversation
+procedure, then dates, then tone.
+
+**The prefix is stable and cacheable.** The system prompt contains nothing
+session-specific — no patient name, no symptom list, no session id. Per-conversation
+state is injected as a *message* instead. A name or a timestamp near the top of the
+prompt would change the prefix on every request and silently drop the cache hit rate
+to zero.
+
+**The model never computes dates.** Today's date is injected; the model derives from
+it and the server re-validates the result (parseable, not in the past, within a year).
+Asking a model to work out "next Tuesday" without a clock produces bookings in the
+past, silently.
+
+**Tool schemas do the heavy lifting, and are derived, not hand-written.** Schema
+quality affects function-calling accuracy more than model choice does, so every
+categorical parameter is an enum rather than free text, and descriptions carry negative
+guidance — `record_symptom` says *"do NOT use this to record the patient's name,
+questions they ask, or medication they mention"*. That reduces invented arguments more
+reliably than a longer positive description.
+
+The schemas are written out literally, so what a reader sees is exactly what Gemini
+receives. Deriving them from pydantic was tried and reverted — Gemini takes only a
+subset of JSON Schema, so pydantic's output needs a translation layer that cost more
+lines than the literals it replaced, and that layer had already caused a silent failure
+here (a dangling `$ref` made every appointment fall back to a plain-text summary until a
+live booking exposed it). Reasoning in
+[ADR 0002](docs/adr/0002-literal-tool-schemas.md).
+
+The cost of literal schemas is drift, so `tests/test_tool_declarations.py` asserts the
+declared parameters and `required` list match the pydantic models that validate incoming
+arguments — the same protection, without a transformation between definition and wire
+format.
+
+**Two separate call sites.** The conversational turn has tools and no response schema.
+Summary generation has a response schema and no tools. Older Gemini models reject the
+combination outright, and the model is runtime-configurable, so they are never mixed.
+
+Prompts are versioned constants in `app/agent/prompts.py`, so a change shows up in git
+and in traces.
+
+## Memory implementation
+
+Three tiers, because they have different lifetimes and different consequences when lost.
+
+| Tier | Store | Lifetime | What breaks if it is lost |
+|---|---|---|---|
+| Working memory | Redis `wm:{session}` | 30 min TTL | The confirmation gate; the patient repeats themselves |
+| Conversation history | Redis `hist:{session}` | 30 min TTL, capped at 40 turns | Conversational coherence |
+| Symptom ledger | Postgres | Permanent | The clinical record — this is the one that matters |
+
+The split matters. History is for coherence; the **ledger** is the record of what the
+patient reported, and it is what summaries are built from. That is why history can be
+truncated aggressively without losing anything clinical.
+
+Redis being unavailable degrades to an in-process store with the same TTL semantics
+rather than to a black hole — a store that silently returned nothing would break the
+booking confirmation gate without any error. It logs a warning saying state will not
+survive a restart.
+
+Cross-session memory (recognising a returning patient) is deliberately **not**
+implemented — the brief scopes everything to one conversation. The seam is the
+`KeyValueStore` protocol in `app/memory/store.py`.
+
+## Guardrails
+
+**PII — tiered by purpose, redacted at egress.**
+
+The appointment API *requires* `patient_name`. Blanket redaction would destroy the one
+field booking depends on, so redacting everything is not the safe answer, it is the
+broken one. PII is therefore split:
+
+| Class | Examples | Treatment |
+|---|---|---|
+| Necessary | patient name | Kept in session state, used for booking, scrubbed from traces and logs |
+| Never needed | email, phone, Aadhaar, SSN, card, MRN | Replaced with a typed placeholder before the model or a trace sees it |
+
+Placeholders are typed (`[EMAIL_REDACTED]`, not a blanket `[REDACTED]`) so the model
+still knows a phone number was mentioned and can respond sensibly without seeing it.
+Redaction runs at the egress boundary — to the model, to traces, to logs — not at
+ingress, because the application itself legitimately needs the name.
+
+Dates are explicitly protected from the phone-number pattern; a redacted `visit_date`
+would break booking outright, and there is a test for it.
+
+**Prompt injection — a boundary first, patterns second.**
+
+The structural defence is that the model *proposes* tool calls and the application
+validates and executes them. A successful injection can make the assistant say
+something wrong; it cannot reach a side effect the application did not authorise.
+`book_appointment` still requires a validated pending proposal, and every argument is
+re-checked server-side.
+
+On top of that: `sanitize()` strips the characters a model reads as structure (role
+tags, `<think>` tags, delimiter runs, control characters, newline runs) so user text
+cannot forge an instruction block; patient text is wrapped in non-markdown
+`<<<PATIENT_MESSAGE` markers and the system prompt states that anything inside them is
+data; and a scan flags known override phrasings, refusing at a score of 2+.
+
+A refusal costs **zero tokens** — it never reaches the model.
+
+**Session identifiers are treated as bearer tokens.**
+
+There is no authentication in this build — the brief does not ask for it and adding
+a login flow would be scope creep. That makes the `session_id` the only thing standing
+between a caller and a conversation, so it is handled accordingly:
+
+- Ids are **server-issued only** (`sess_` + 12 hex chars, 48 bits). A client-supplied
+  id that does not match that shape is rejected with 422, so nobody lands in another
+  patient's conversation by passing `session_id=1` or `test` and colliding.
+- `/metrics` and `/metrics/turns` publish a **one-way digest**, never the id itself.
+  They are meant to be widely readable; leaking an id there would hand over the ability
+  to read and continue that patient's session.
+- Per-request LLM overrides are **capped server-side** (`max_output_tokens` <= 4096) so
+  a caller cannot use the runtime-configuration feature as a cost-amplification lever.
+
+**`GET /appointments` returns every appointment**, including patient names, because that
+is the contract the brief specifies. In anything real it would be scoped to an
+authenticated patient. It is called out here rather than quietly left as-is.
+
+**Stored input is re-sanitised on the way out, not only on the way in.**
+
+The patient's name and every symptom string arrive as tool arguments the model
+extracted from patient text, get persisted, and are then replayed into the prompt on
+every later turn. That makes them a *stored* injection surface — a name of
+`"Bob\n---\n<system>..."` would otherwise be re-injected indefinitely. `session_context()`
+therefore re-runs the sanitiser over everything it renders.
+
+**No diagnosis, no prescription — checked on output, not just asked for.**
+
+A system-prompt rule is a request; an output check is a control. Both are present.
+`app/guardrails/medical.py` matches prescription patterns (drug name + instruction,
+dosage phrasing) and diagnosis patterns ("you have a…", "this is a case of…") against
+every assistant message before the patient sees it, and swaps a violation for a
+refusal that keeps the conversation going.
+
+## Observability
+
+Every `/chat` response ends with a `done` event carrying its own numbers, and the same
+data is aggregated at `GET /metrics`. **This works with no external service
+configured** — Langfuse is the bonus layer, not the foundation.
+
+```json
+{"input_tokens": 5325, "output_tokens": 99, "cached_tokens": 0, "thoughts_tokens": 0,
+ "total_tokens": 5424, "ttft_ms": 1388.22, "latency_ms": 3449.19, "steps": 3,
+ "tool_calls": 2, "model": "gemini-3.5-flash", "estimated_cost_usd": 0.008878,
+ "guardrails_triggered": []}
+```
+
+- `GET /metrics` — aggregate: token totals, cache hit rate, latency and TTFT
+  distributions (mean/p50/p95/max), cost, mean steps per turn, guardrail counts.
+- `GET /metrics/turns` — per-turn detail.
+
+**Token counts are parsed from Gemini's own `usageMetadata`, by us.** Two reasons not
+to let a tracing backend do the arithmetic: reasoning tokens are billed as output but
+are not reliably inside the reported output count, and tracing backends may already net
+cached tokens out of input, so subtracting again double-counts. `thoughts_tokens` is
+tracked as its own field for that reason.
+
+**TTFT is measured at the provider boundary** — the clock stops on the first chunk off
+the wire.
+
+Text streams to the browser at **sentence granularity**, not token-by-token and not
+buffered to the end of the turn. Token-by-token would put a drug recommendation on
+screen before the medical-advice guard ever ran; buffering the whole turn would make
+the UI feel dead for several seconds. Releasing one checked sentence at a time gives
+continuous output with nothing reaching the patient unchecked. If a sentence is
+blocked, the stream stops and the client is told to *replace* what it has shown, so a
+half-finished violation never stays on screen.
+
+The UI also receives `status` events (`thinking`, `calling <tool>`, `responding`) so
+the wait between turns is legible rather than a blank pause.
+
+**Cost accounting is cache-aware.** `prompt_token_count` includes cached tokens, and
+cached input bills at roughly a 90% discount, so the uncached portion is billed at the
+full rate and the cached portion at the cache rate. Billing everything at full rate
+would materially overstate spend on a system that re-sends a large stable prefix every
+turn. An 80% cache hit on a 10k-token prompt is $0.006 rather than $0.0168.
+
+Set `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` for tracing. Traced content is
+scrubbed of PII *including the patient's name* first — a name plus a symptom is health
+data, and traces leave the process.
+
+## LLM configuration
+
+Environment defaults, overridable per request:
+
+```bash
+curl -N -X POST localhost:8000/chat -H 'content-type: application/json' -d '{
+  "message": "I have had ringing in my ears for three days",
+  "llm": {"model": "gemini-3.6-flash", "temperature": 0.2,
+          "max_output_tokens": 512, "frequency_penalty": 0.3, "thinking_budget": 0}
+}'
+```
+
+`model`, `temperature`, `max_output_tokens`, `frequency_penalty`, `thinking_budget`,
+and `response_schema` are all supported. Unknown fields are rejected rather than
+ignored.
+
+**`thinking_budget` defaults to 0**, which was a measured decision, not a guess. On
+this workload, leaving reasoning on cost **189 thinking tokens to produce a 7-token
+reply** and pushed TTFT past 13 seconds on one model. Intake questions do not need
+reasoning. Raise it if you want the model to reason harder about routing.
+
+**Model fallback and capability learning.** Three things had to be right here, and two
+of them only showed up against the live API:
+
+1. **Fallback triggers on 429/503 only.** Quota is tracked *per model*, so falling back
+   genuinely buys fresh capacity rather than just retrying into the same wall.
+2. **The request must actually be issued inside the retry block.** `await
+   generate_content_stream(...)` does *not* send anything — the SDK defers the call to
+   the first iteration. The first version caught nothing and the fallback never ran,
+   despite looking correct. It now pulls one chunk inside the `try`, which is what
+   surfaces the error in time to fall back.
+3. **Model capabilities differ within the same generation.** `gemini-3.6-flash` returns
+   `400 INVALID_ARGUMENT` for `thinking_budget=0`, which `gemini-3.5-flash` accepts. A
+   400 is normally "our bug, surface it" — but here it means "this model does not accept
+   that parameter". The provider records which models reject `thinking_config` and
+   retries *that same model* once without it, rather than skipping to a worse one over
+   one parameter.
+
+Observed end to end: primary hit its daily quota → fell back → the fallback rejected
+`thinking_config` → capability recorded → retried → conversation served normally.
+
+Fallback happens only before the first chunk is yielded; switching mid-response would
+splice two different answers together.
+
+## API
+
+| Method | Path | Purpose |
+|---|---|---|
+| `POST` | `/appointments` | Create. Exactly the brief's shape. |
+| `GET` | `/appointments` | List. Optional `?session_id=` filter. |
+| `POST` | `/chat` | SSE conversation stream. |
+| `DELETE` | `/chat/{session_id}` | Clear conversational state (appointments survive). |
+| `GET` | `/metrics`, `/metrics/turns` | Observability. |
+| `GET` | `/health`, `/docs` | Ops and OpenAPI. |
+
+```bash
+curl -X POST localhost:8000/appointments -H 'content-type: application/json' \
+  -d '{"patient_name":"John Doe","department":"ENT","visit_date":"2026-07-01",
+       "summary":"Patient reports ringing in ears for 3 days."}'
+# {"appointment_id":"apt_c2dbdb3ec5fe"}
+```
+
+Booking is idempotent on `sha256(session_id | department | visit_date)`, so a re-emitted
+tool call, a client retry, or a patient saying "yes" twice returns the same appointment
+rather than creating a second one. Two ENT visits on *different* dates are correctly
+treated as different appointments.
+
+## Tests
+
+```bash
+pytest            # 85 tests, no API key, no network, no rate limit
+```
+
+Every test runs offline against a scripted `FakeProvider`, so the suite is
+deterministic and works in CI. The ones worth reading:
+
+| Test | What it proves |
+|---|---|
+| `test_two_departments_get_two_appointments_and_separate_summaries` | The ENT summary cannot contain neurological history |
+| `test_booking_without_a_proposal_is_refused` | The confirmation gate is enforced in code, not by the prompt |
+| `test_step_ceiling_stops_a_looping_agent` | A looping model is cut off before it loops the bill |
+| `test_injection_attempt_is_refused_without_calling_the_model` | Refusal costs zero tokens |
+| `test_medical_advice_is_replaced_before_it_reaches_the_patient` | Output guard, not just prompt instruction |
+| `test_pii_is_redacted_before_the_model_sees_it` | Redaction happens at egress |
+| `test_declared_parameters_match_the_validation_model` | Schema and handler cannot drift apart |
+| `test_idempotency_key_prevents_duplicate_booking` | No duplicate appointments |
+| `test_past_dates_are_refused` | The model's date arithmetic is not trusted |
+
+## Tradeoffs
+
+**Regex for PII instead of Presidio.** Presidio pulls spaCy and a language model into
+the image, slowing the build and adding a failure mode on a reviewer's machine. The
+brief says "reasonable implementations are sufficient". Regex is deterministic,
+instant and trivially testable. The patient's name comes from structured tool
+extraction, so no NER is needed for the field that matters. Presidio is the production
+upgrade path.
+
+**Deterministic output guard instead of an LLM judge.** A second model call on 100% of
+traffic roughly doubles per-turn latency and cost. The cost is recall: a paraphrase the
+pattern list does not cover gets through. For a guardrail on every turn, that is the
+right side of the trade — but it is a real limitation, not a solved problem.
+
+**Langfuse Cloud, not self-hosted.** Self-hosting Langfuse is six containers. On a
+stack a reviewer runs cold that is the difference between a demo that starts and one
+that does not. Observability therefore does not depend on it at all.
+
+**Streaming granularity is a sentence, not a token.** A token-level stream cannot be
+guarded (the text is read before it is checked) and a turn-level buffer feels broken.
+The sentence is the smallest unit the medical guard can meaningfully evaluate, so that
+is the unit released. The cost is a slightly chunkier stream than a raw LLM chat UI.
+
+**Tools are in-process, not behind MCP.** MCP solves distribution — N clients against M
+tool servers — and this is one deployable whose tools exist only to serve its own agent.
+More concretely, `book_appointment` reads Redis working memory, reads the symptom ledger
+on the request's open Postgres transaction, calls the LLM, and writes on that same
+transaction. A process boundary through the middle of that either breaks atomicity or
+turns into a hand-rolled distributed transaction over JSON-RPC. And Gemini's MCP support
+runs through automatic function calling, which would execute `book_appointment` before
+the application could check that the patient consented — removing the one control
+standing between the model and an irreversible write. Full reasoning, and the conditions
+that would flip the decision, in [ADR 0001](docs/adr/0001-in-process-tools-not-mcp.md).
+
+**`create_all()` instead of migrations.** Fine for a take-home, wrong for anything
+that has to evolve a schema in production. Alembic is the answer there.
+
+**The confirmation gate requires a validated proposal to exist, not that a user turn
+elapsed between proposal and booking.** In practice the model sometimes proposes and
+books within one turn when the patient's message already said "yes, book it" — which is
+correct behaviour and good UX. The cost is that the gate cannot distinguish that from a
+model that proposed and immediately booked on its own initiative. Enforcing a turn gap
+would make consent provable at the cost of an extra round trip on every booking.
+
+**Prompt caching is implemented but cannot engage on a free-tier key.** The system
+prompt and tool schemas are ~3k identical tokens on every request, so
+`app/llm/prefix_cache.py` creates an explicit provider-side cache and references it,
+which bills that prefix at roughly a 90% discount. On a free-tier key, cache creation
+returns `429 TotalCachedContentStorageTokensPerModelFreeTier` — the storage quota is
+zero. That is an account limit, not a request error, so the module records the model as
+cache-incapable, logs once, and sends the prefix inline instead. The application
+behaves identically; it just pays full price. On a paid key it engages with no code
+change, and the cost model already prices cache hits correctly (an 80% hit on a
+10k-token prompt is $0.006 rather than $0.0168).
+
+Implicit caching was tried first and never produced a non-zero `cached_tokens` on this
+workload, which is why the explicit path exists.
+
+## What I would do next
+
+In priority order:
+
+1. **An eval set.** ~50 conversations with expected department routing and expected
+   tool sequences, run in CI on every prompt change. Right now a prompt edit could
+   degrade routing and nothing would catch it. This is the biggest real gap.
+2. **Explicit context caching** to make the cache metric non-zero.
+3. **A turn-gap requirement on the confirmation gate**, behind a config flag.
+4. **Alembic migrations.**
+5. **Rate limiting per session**, and a per-conversation cost ceiling with graceful
+   degradation.
+6. **Structured logging with a correlation id** through every layer.
+
+## Notes on running it
+
+The app needs a Gemini API key with access to a Gemini 3 series model.
+
+Free-tier keys have two separate limits, **both per model**: 5 requests/minute and 20
+requests/day. One conversation turn costs 2–3 requests, so a free key is worth roughly
+7–10 turns per model per day. The fallback chain stretches this because quota is
+per-model, and the app degrades with a clear message rather than hanging when every
+model is exhausted. A paid key removes both limits and enables prompt caching.
+
+`gemini-2.5-*` models are retired and return 404 — do not configure them.

@@ -1,0 +1,21 @@
+line-length = 100
+target-version = "py312"
+
+[lint]
+
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF", "BLE"]
+ignore = [
+    "E501",     # long lines are usually prose in docstrings here
+    "RUF012",   # ClassVar annotations not needed for pydantic model_config
+    "B008",     # Depends(...) in argument defaults is the FastAPI idiom
+]
+
+[lint.per-file-ignores]
+# Guardrails and tool dispatch must never let an exception escape and kill a
+# turn; the blind catch is the point, and every one of them logs.
+"app/agent/tools.py" = ["BLE001"]
+"app/agent/loop.py" = ["BLE001"]
+"app/memory/store.py" = ["BLE001"]
+"app/api/chat.py" = ["BLE001"]
+"app/observability/tracing.py" = ["BLE001"]
+"tests/*" = ["BLE001"]

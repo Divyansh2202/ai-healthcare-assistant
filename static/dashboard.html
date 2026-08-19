@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Metrics · Healthcare Assistant</title>
+<style>
+  :root { --bg:#f6f7f9; --fg:#1a1d21; --muted:#6b7280; --line:#e3e6ea; --accent:#2563eb; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#14171a; --fg:#e8eaed; --muted:#9aa3ad; --line:#2a2f35; --accent:#60a5fa; }
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; padding:20px; background:var(--bg); color:var(--fg);
+         font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }
+  header { display:flex; justify-content:space-between; align-items:baseline; margin-bottom:18px; }
+  h1 { font-size:16px; margin:0; }
+  h2 { font-size:13px; margin:26px 0 8px; color:var(--muted); font-weight:600;
+       text-transform:uppercase; letter-spacing:.04em; }
+  a { color:var(--accent); }
+  .tiles { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:10px; }
+  .tile { border:1px solid var(--line); border-radius:10px; padding:12px 14px; }
+  .tile .label { font-size:12px; color:var(--muted); }
+  .tile .value { font-size:22px; font-variant-numeric:tabular-nums; margin-top:3px; }
+  table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; }
+  th,td { text-align:right; padding:6px 10px; border-bottom:1px solid var(--line); font-size:13px; }
+  th:first-child, td:first-child { text-align:left; }
+  th { color:var(--muted); font-weight:600; }
+  .wrap { overflow-x:auto; }
+  .empty { color:var(--muted); padding:14px 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Metrics</h1>
+  <span><a href="/">chat</a> · <a href="/metrics">raw JSON</a> · <a href="/docs">API</a></span>
+</header>
+<div id="root"><p class="empty">Loading…</p></div>
+
+<script>
+const n = (v, d = 0) => v == null ? '—' : Number(v).toLocaleString(undefined,
+  { minimumFractionDigits: d, maximumFractionDigits: d });
+
+function dist(title, d) {
+  if (!d) return '';
+  return `<h2>${title}</h2><div class="wrap"><table>
+    <tr><th>mean</th><th>p50</th><th>p95</th><th>max</th></tr>
+    <tr><td>${n(d.mean)}</td><td>${n(d.p50)}</td><td>${n(d.p95)}</td><td>${n(d.max)}</td></tr>
+  </table></div>`;
+}
+
+async function render() {
+  const [m, turns] = await Promise.all([
+    fetch('/metrics').then(r => r.json()),
+    fetch('/metrics/turns?limit=15').then(r => r.json()),
+  ]);
+  const s = m.summary;
+  const root = document.getElementById('root');
+
+  if (!s || !s.turns) {
+    root.innerHTML = '<p class="empty">No turns recorded yet. Send a message in the '
+      + '<a href="/">chat</a> first.</p>';
+    return;
+  }
+
+  const guardrails = Object.entries(s.guardrails_triggered || {});
+
+  root.innerHTML = `
+    <div class="tiles">
+      <div class="tile"><div class="label">Turns</div><div class="value">${n(s.turns)}</div></div>
+      <div class="tile"><div class="label">Total tokens</div><div class="value">${n(s.tokens.total)}</div></div>
+      <div class="tile"><div class="label">Cache hit rate</div><div class="value">${n(s.tokens.cache_hit_rate * 100, 1)}%</div></div>
+      <div class="tile"><div class="label">Total cost</div><div class="value">$${n(s.cost_usd.total, 4)}</div></div>
+      <div class="tile"><div class="label">Cost / turn</div><div class="value">$${n(s.cost_usd.mean_per_turn, 4)}</div></div>
+      <div class="tile"><div class="label">Steps / turn</div><div class="value">${n(s.agent.mean_steps, 2)}</div></div>
+    </div>
+
+    <h2>Tokens</h2>
+    <div class="wrap"><table>
+      <tr><th>input</th><th>output</th><th>cached</th><th>thinking</th></tr>
+      <tr><td>${n(s.tokens.input)}</td><td>${n(s.tokens.output)}</td>
+          <td>${n(s.tokens.cached)}</td><td>${n(s.tokens.thoughts)}</td></tr>
+    </table></div>
+
+    ${dist('Latency (ms)', s.latency_ms)}
+    ${dist('Time to first token (ms)', s.ttft_ms)}
+
+    <h2>Guardrails triggered</h2>
+    ${guardrails.length
+      ? `<div class="wrap"><table>${guardrails
+          .map(([k, v]) => `<tr><td>${k}</td><td>${n(v)}</td></tr>`).join('')}</table></div>`
+      : '<p class="empty">None triggered.</p>'}
+
+    <h2>Recent turns</h2>
+    <div class="wrap"><table>
+      <tr><th>session</th><th>model</th><th>in</th><th>cached</th><th>out</th>
+          <th>ttft ms</th><th>latency ms</th><th>steps</th><th>cost</th><th>guardrails</th></tr>
+      ${turns.map(t => `<tr>
+        <td>${t.session_id}</td><td>${t.model}</td>
+        <td>${n(t.input_tokens)}</td><td>${n(t.cached_tokens)}</td><td>${n(t.output_tokens)}</td>
+        <td>${n(t.ttft_ms)}</td><td>${n(t.latency_ms)}</td><td>${n(t.steps)}</td>
+        <td>$${n(t.estimated_cost_usd, 4)}</td>
+        <td>${(t.guardrails_triggered || []).join(', ') || '—'}</td>
+      </tr>`).join('')}
+    </table></div>`;
+}
+
+render();
+setInterval(render, 5000);
+</script>
+</body>
+</html>

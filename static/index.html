@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Healthcare Assistant</title>
+<style>
+  :root { --bg:#f6f7f9; --fg:#1a1d21; --muted:#6b7280; --line:#e3e6ea; --accent:#2563eb; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#14171a; --fg:#e8eaed; --muted:#9aa3ad; --line:#2a2f35; --accent:#60a5fa; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
+         background:var(--bg); color:var(--fg); display:flex; flex-direction:column; height:100vh; }
+  header { padding:14px 18px; border-bottom:1px solid var(--line); display:flex;
+           justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; }
+  h1 { font-size:15px; margin:0; font-weight:600; }
+  .meta { font-size:12px; color:var(--muted); font-variant-numeric:tabular-nums; }
+  #log { flex:1; overflow-y:auto; padding:18px; display:flex; flex-direction:column; gap:12px; }
+  .msg { max-width:min(680px,88%); padding:10px 14px; border-radius:12px; white-space:pre-wrap; }
+  .user { align-self:flex-end; background:var(--accent); color:#fff; }
+  .bot { align-self:flex-start; background:transparent; border:1px solid var(--line); }
+  .tool { align-self:flex-start; font-size:12px; color:var(--muted); font-family:ui-monospace,monospace; }
+  .status { align-self:flex-start; font-size:12px; color:var(--muted); display:flex; gap:6px; align-items:center; }
+  .status .dot { width:6px; height:6px; border-radius:50%; background:var(--muted); animation:pulse 1.2s ease-in-out infinite; }
+  .status .dot:nth-child(2){ animation-delay:.15s } .status .dot:nth-child(3){ animation-delay:.3s }
+  @keyframes pulse { 0%,100%{opacity:.25; transform:translateY(0)} 50%{opacity:1; transform:translateY(-2px)} }
+  .bot.streaming::after { content:'▍'; opacity:.5; animation:blink 1s steps(2) infinite; }
+  @keyframes blink { 50% { opacity:0 } }
+  .stats { align-self:flex-start; font-size:11px; color:var(--muted);
+           font-family:ui-monospace,monospace; border-left:2px solid var(--line); padding-left:8px; }
+  form { display:flex; gap:8px; padding:14px 18px; border-top:1px solid var(--line); }
+  input { flex:1; padding:11px 14px; border:1px solid var(--line); border-radius:9px;
+          background:var(--bg); color:var(--fg); font-size:15px; }
+  button { padding:11px 18px; border:0; border-radius:9px; background:var(--accent);
+           color:#fff; font-size:15px; cursor:pointer; }
+  button:disabled { opacity:.5; cursor:default; }
+  a { color:var(--accent); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Healthcare Assistant</h1>
+  <span class="meta" id="meta">not a doctor &middot; <a href="/dashboard" target="_blank">metrics</a> &middot; <a href="/docs" target="_blank">/docs</a></span>
+</header>
+
+<div id="log">
+  <div class="msg bot">Hello. Tell me what's bothering you and I'll note it down and get you to the right department. I can't diagnose or recommend medication.</div>
+</div>
+
+<form id="form">
+  <input id="input" placeholder="e.g. I've had ringing in my ears for 3 days" autocomplete="off" autofocus>
+  <button id="send" type="submit">Send</button>
+</form>
+
+<script>
+const log = document.getElementById('log');
+const form = document.getElementById('form');
+const input = document.getElementById('input');
+const send = document.getElementById('send');
+let sessionId = null;
+
+function add(cls, text) {
+  const el = document.createElement('div');
+  el.className = 'msg ' + cls;
+  el.textContent = text;
+  log.appendChild(el);
+  log.scrollTop = log.scrollHeight;
+  return el;
+}
+
+function showStatus(label) {
+  removeStatus();
+  const el = document.createElement('div');
+  el.className = 'status';
+  el.id = 'status';
+  el.innerHTML = '<span class="dot"></span><span class="dot"></span><span class="dot"></span>';
+  el.appendChild(document.createTextNode(' ' + label));
+  log.appendChild(el);
+  log.scrollTop = log.scrollHeight;
+}
+
+function removeStatus() {
+  const el = document.getElementById('status');
+  if (el) el.remove();
+}
+
+form.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const message = input.value.trim();
+  if (!message) return;
+  add('user', message);
+  input.value = '';
+  send.disabled = true;
+
+  // The bubble tokens stream into. Created lazily on the first text event so
+  // an empty one never appears for a turn that is only tool calls.
+  let bubble = null;
+
+  try {
+    const res = await fetch('/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message, session_id: sessionId })
+    });
+
+    // Parse the SSE stream by hand: fetch() gives us a byte stream, and we
+    // need POST, which EventSource does not support.
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      const frames = buffer.split('\n\n');
+      buffer = frames.pop();
+
+      for (const frame of frames) {
+        const evLine = frame.match(/^event: (.+)$/m);
+        const dataLine = frame.match(/^data: (.+)$/m);
+        if (!evLine || !dataLine) continue;
+        const type = evLine[1];
+        const data = JSON.parse(dataLine[1]);
+
+        if (type === 'session') {
+          sessionId = data.session_id;
+        } else if (type === 'status') {
+          showStatus(data.state === 'thinking' ? 'thinking' : 'responding');
+        } else if (type === 'text') {
+          removeStatus();
+          if (!bubble) { bubble = add('bot', ''); bubble.classList.add('streaming'); }
+          // A guard violation replaces what was streamed so far rather than
+          // appending to it, so a blocked half-sentence never stays on screen.
+          if (data.replace) bubble.textContent = data.delta;
+          else bubble.textContent += data.delta;
+          log.scrollTop = log.scrollHeight;
+        } else if (type === 'tool' && 'ok' in data) {
+          removeStatus();
+          add('tool', `${data.name} → ${data.ok ? 'ok' : 'rejected'}`);
+          bubble = null;
+        } else if (type === 'tool') {
+          showStatus(`calling ${data.name}`);
+        } else if (type === 'done') {
+          removeStatus();
+          if (bubble) bubble.classList.remove('streaming');
+          const m = data.metrics;
+          add('stats',
+            `${m.model} · ttft ${m.ttft_ms ?? '—'}ms · ${Math.round(m.latency_ms)}ms · ` +
+            `in ${m.input_tokens} (cached ${m.cached_tokens}) · out ${m.output_tokens} · ` +
+            `${m.steps} step(s) · $${m.estimated_cost_usd}` +
+            (m.guardrails_triggered.length ? ` · guardrails: ${m.guardrails_triggered.join(', ')}` : ''));
+        } else if (type === 'error') {
+          add('bot', data.message);
+        }
+      }
+    }
+  } catch (err) {
+    removeStatus();
+    add('bot', 'Could not reach the server: ' + err.message);
+  } finally {
+    removeStatus();
+    if (bubble) bubble.classList.remove('streaming');
+    send.disabled = false;
+    input.focus();
+  }
+});
+</script>
+</body>
+</html>
